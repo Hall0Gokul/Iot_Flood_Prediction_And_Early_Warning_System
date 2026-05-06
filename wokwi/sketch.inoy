@@ -1,0 +1,389 @@
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+
+// ── WiFi (Wokwi built-in simulation network) ──────────────────────
+const char* WIFI_SSID     = "Wokwi-GUEST";
+const char* WIFI_PASSWORD = "";
+
+// ── MQTT (same broker as Flask app) ───────────────────────────────
+const char* MQTT_BROKER   = "broker.hivemq.com";
+const int   MQTT_PORT     = 1883;
+const char* TOPIC_SENSOR  = "flood/sensor/gokul";   // ESP32 → Flask
+const char* TOPIC_ALERT   = "flood/alert/gokul";    // Flask → ESP32
+const char* CLIENT_ID     = "esp32-floodsense";
+
+// ── Pin Definitions ───────────────────────────────────────────────
+#define PIN_SW1       23    // Float LOW
+#define PIN_SW2       14    // Float MID
+#define PIN_SW3       27    // Float HIGH
+#define PIN_DHT       12    // DHT22
+#define PIN_SOIL      34    // Soil Moisture ADC
+#define PIN_RAIN      36    // Rainfall ADC (VP)
+#define PIN_TURB      32    // Turbidity ADC
+#define PIN_FLOW      25    // YF-S201 pulse input
+#define PIN_LED_G     26    // Green LED – SAFE/NORMAL
+#define PIN_LED_Y     33    // Yellow LED – WATCH
+#define PIN_LED_R     19    // Red LED – ALERT
+#define PIN_BUZZER    18    // Buzzer
+
+// ── Sensor Config ─────────────────────────────────────────────────
+#define DHT_TYPE      DHT22
+#define PUBLISH_MS    5000          // publish interval (ms)
+#define FLOW_PULSES_PER_L  7.5f    // YF-S201 calibration
+
+// ── Objects ───────────────────────────────────────────────────────
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+DHT dht(PIN_DHT, DHT_TYPE);
+WiFiClient   wifiClient;
+PubSubClient mqtt(wifiClient);
+
+// ── State ─────────────────────────────────────────────────────────
+volatile uint32_t flowPulseCount = 0;
+unsigned long lastPublish  = 0;
+unsigned long lastFlowTime = 0;
+String  currentAlert  = "NORMAL";
+
+// ─────────────────────────────────────────────────────────────────
+// FLOW SENSOR ISR
+// ─────────────────────────────────────────────────────────────────
+void IRAM_ATTR flowPulseISR() {
+  flowPulseCount++;
+}
+
+// ─────────────────────────────────────────────────────────────────
+// ADC → Physical Unit Helpers
+// ─────────────────────────────────────────────────────────────────
+
+// Potentiometer (0–4095) → Water level 0–10 m derived from float switches
+// Float switches give coarse level; pot refines in wokwi sim
+
+/*float readWaterLevel() {
+  bool sw1 = digitalRead(PIN_SW1);  // LOW  sensor
+  bool sw2 = digitalRead(PIN_SW2);  // MID  sensor
+  bool sw3 = digitalRead(PIN_SW3);  // HIGH sensor
+  // Map float switch states to simulated water level
+  if (sw3) return 8.0f + random(0, 20) * 0.1f;   // HIGH
+  if (sw2) return 4.0f + random(0, 20) * 0.1f;   // MID
+  if (sw1) return 1.5f + random(0, 10) * 0.1f;   // LOW
+  return 0.3f;                                     // DRY
+}*/
+
+float readWaterLevel() {
+  bool sw1 = digitalRead(PIN_SW1);
+  bool sw2 = digitalRead(PIN_SW2);
+  bool sw3 = digitalRead(PIN_SW3);
+  if (sw3) return 55.0f;   // ALERT
+  if (sw2) return 20.0f;   // WATCH
+  if (sw1) return 10.0f;   // NORMAL
+  return 0.3f;             // DRY
+}
+
+
+// Pot 0–4095 → Rainfall 0–200 mm
+float readRainfall() {
+  int raw = analogRead(PIN_RAIN);
+  return raw * (200.0f / 4095.0f);
+}
+
+// Pot 0–4095 → Soil Moisture 0–100%
+float readSoilMoisture() {
+  int raw = analogRead(PIN_SOIL);
+  return raw * (100.0f / 4095.0f);
+}
+
+// Pot 0–4095 → Turbidity 0–1000 NTU
+float readTurbidity() {
+  int raw = analogRead(PIN_TURB);
+  return raw * (1000.0f / 4095.0f);
+}
+
+// Flow pulses → velocity m/s (simplified for simulation)
+float readFlowVelocity() {
+  unsigned long now     = millis();
+  unsigned long elapsed = now - lastFlowTime;
+  if (elapsed < 1000) return 0.0f;  // wait 1s window
+
+  noInterrupts();
+  uint32_t pulses = flowPulseCount;
+  flowPulseCount  = 0;
+  interrupts();
+
+  // In Wokwi: pot connected to flow pin drives ADC, not pulses
+  // Simulate from ADC pot instead
+  int raw = analogRead(PIN_FLOW);
+  lastFlowTime = now;
+  return raw * (10.0f / 4095.0f);  // 0–10 m/s
+}
+
+// ─────────────────────────────────────────────────────────────────
+// LCD DISPLAY
+// ─────────────────────────────────────────────────────────────────
+void updateLCD(float wl, float hum, float temp, String alert) {
+  lcd.clear();
+  // Row 0: "FloodSense ALERT "
+  lcd.setCursor(0, 0);
+  lcd.print("FloodSense ");
+  lcd.print(alert);
+
+  // Row 1: "WL:X.Xm H:XX% T:XX"
+  lcd.setCursor(0, 1);
+  lcd.print("WL:");
+  lcd.print(wl, 1);
+  lcd.print("m H:");
+  lcd.print((int)hum);
+  lcd.print("% T:");
+  lcd.print((int)temp);
+  lcd.print("C");
+}
+
+// ─────────────────────────────────────────────────────────────────
+// LED / BUZZER ALERT INDICATOR
+// ─────────────────────────────────────────────────────────────────
+void setAlertIndicators(String alert) {
+  currentAlert = alert;
+  digitalWrite(PIN_LED_G, LOW);
+  digitalWrite(PIN_LED_Y, LOW);
+  digitalWrite(PIN_LED_R, LOW);
+  noTone(PIN_BUZZER);
+
+  if (alert == "NORMAL") {
+    digitalWrite(PIN_LED_G, HIGH);
+  } else if (alert == "WATCH") {
+    digitalWrite(PIN_LED_Y, HIGH);
+  } else if (alert == "ALERT") {
+    digitalWrite(PIN_LED_R, HIGH);
+    tone(PIN_BUZZER, 1000);   // 1 kHz alarm
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────
+// MQTT CALLBACK – receives alert from Flask app
+// ─────────────────────────────────────────────────────────────────
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+
+  Serial.print("[MQTT IN] ");
+  Serial.println(msg);
+
+  // Parse JSON: {"status":"FLOOD_ALERT","alert_level":"ALERT",...}
+  StaticJsonDocument<512> doc;
+  DeserializationError err = deserializeJson(doc, msg);
+  if (err) {
+    Serial.println("JSON parse error");
+    return;
+  }
+
+  String alertLevel = "NORMAL";
+  if (doc.containsKey("alert_level")) {
+    alertLevel = doc["alert_level"].as<String>();
+  } else if (doc.containsKey("status")) {
+    // Fallback from Flask's FLOOD_ALERT format
+    alertLevel = "ALERT";
+  }
+
+  setAlertIndicators(alertLevel);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("** ML RESULT **");
+  lcd.setCursor(0, 1);
+  lcd.print("=> ");
+  lcd.print(alertLevel);
+  delay(2000);
+}
+
+// ─────────────────────────────────────────────────────────────────
+// WIFI CONNECT
+// ─────────────────────────────────────────────────────────────────
+void connectWiFi() {
+  Serial.print("[WiFi] Connecting to ");
+  Serial.println(WIFI_SSID);
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Connecting WiFi");
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[WiFi] Connected: " + WiFi.localIP().toString());
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi OK");
+    lcd.setCursor(0, 1);
+    lcd.print(WiFi.localIP().toString());
+    delay(1500);
+  } else {
+    Serial.println("\n[WiFi] Failed – running offline");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi FAILED");
+    lcd.setCursor(0, 1);
+    lcd.print("Offline mode");
+    delay(1500);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────
+// MQTT CONNECT
+// ─────────────────────────────────────────────────────────────────
+/*void connectMQTT() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  Serial.print("[MQTT] Connecting...");
+  int retries = 0;
+  while (!mqtt.connected() && retries < 5) {
+    if (mqtt.connect(CLIENT_ID)) {
+      Serial.println(" Connected!");
+      mqtt.subscribe(TOPIC_ALERT);
+      Serial.print("[MQTT] Subscribed to: ");
+      Serial.println(TOPIC_ALERT);
+    } else {
+      Serial.print(" failed rc=");
+      Serial.print(mqtt.state());
+      Serial.println(" retry in 2s");
+      delay(2000);
+      retries++;
+    }
+  }
+}*/
+
+void connectMQTT() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (mqtt.connected()) return;
+  Serial.print("[MQTT] Connecting...");
+  if (mqtt.connect(CLIENT_ID)) {
+    Serial.println(" Connected!");
+    mqtt.subscribe(TOPIC_ALERT);
+  } else {
+    Serial.print(" failed rc=");
+    Serial.println(mqtt.state());
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────
+// SETUP
+// ─────────────────────────────────────────────────────────────────
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n=== FloodSense ESP32 ===");
+
+  // GPIO
+  pinMode(PIN_SW1,   INPUT);
+  pinMode(PIN_SW2,   INPUT);
+  pinMode(PIN_SW3,   INPUT);
+  pinMode(PIN_LED_G, OUTPUT);
+  pinMode(PIN_LED_Y, OUTPUT);
+  pinMode(PIN_LED_R, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+
+  // Flow sensor pulse interrupt (disabled in wokwi pot mode)
+  // attachInterrupt(digitalPinToInterrupt(PIN_FLOW), flowPulseISR, RISING);
+
+  // LCD
+  Wire.begin(21, 22);
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("FloodSense v1.0");
+  lcd.setCursor(0, 1);
+  lcd.print("Initializing...");
+  delay(1500);
+
+  // DHT22
+  dht.begin();
+
+  // WiFi + MQTT
+  connectWiFi();
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  connectMQTT();
+
+  // Default state: NORMAL (green LED on)
+  setAlertIndicators("NORMAL");
+  lastPublish  = millis();
+  lastFlowTime = millis();
+
+  Serial.println("[Setup] Done. Publishing every 5s to: " + String(TOPIC_SENSOR));
+}
+
+// ─────────────────────────────────────────────────────────────────
+// LOOP
+// ─────────────────────────────────────────────────────────────────
+void loop() {
+  // Reconnect MQTT if dropped
+  if (!mqtt.connected()) {
+    connectMQTT();
+  }
+  mqtt.loop();
+
+  unsigned long now = millis();
+  if (now - lastPublish < PUBLISH_MS) return;
+  lastPublish = now;
+
+  // ── Read all sensors ────────────────────────────────────────────
+  float waterLevel    = readWaterLevel();
+  float rainfall      = readRainfall();
+  float soilMoisture  = readSoilMoisture();
+  float turbidity     = readTurbidity();
+  float flowVelocity  = readFlowVelocity();
+  float temperature   = dht.readTemperature();
+  float humidity      = dht.readHumidity();
+
+  // Handle DHT read failure
+  if (isnan(temperature)) temperature = 28.0f;
+  if (isnan(humidity))    humidity    = 65.0f;
+
+  // ── Float switch water level indicator (coarse) ─────────────────
+  bool sw1 = digitalRead(PIN_SW1);
+  bool sw2 = digitalRead(PIN_SW2);
+  bool sw3 = digitalRead(PIN_SW3);
+  String wlLabel = sw3 ? "HIGH" : sw2 ? "MID" : sw1 ? "LOW" : "DRY";
+
+  // ── Serial debug ────────────────────────────────────────────────
+  Serial.println("──────────────────────────────────");
+  Serial.printf("Water Level : %.2f m  [%s]\n", waterLevel, wlLabel.c_str());
+  Serial.printf("Rainfall    : %.1f mm\n", rainfall);
+  Serial.printf("Soil Moist  : %.1f %%\n", soilMoisture);
+  Serial.printf("Turbidity   : %.0f NTU\n", turbidity);
+  Serial.printf("Flow Vel    : %.2f m/s\n", flowVelocity);
+  Serial.printf("Temp/Hum    : %.1f°C / %.0f%%\n", temperature, humidity);
+  Serial.printf("Alert State : %s\n", currentAlert.c_str());
+
+  // ── Update LCD ──────────────────────────────────────────────────
+  updateLCD(waterLevel, humidity, temperature, currentAlert);
+
+  // ── Publish JSON to MQTT → Flask picks it up ────────────────────
+  StaticJsonDocument<256> doc;
+  doc["water_level_m"]     = round(waterLevel * 100.0f) / 100.0f;
+  doc["rainfall_24h_mm"]   = round(rainfall * 10.0f) / 10.0f;
+  doc["soil_moisture_pct"] = round(soilMoisture * 10.0f) / 10.0f;
+  doc["flow_velocity_ms"]  = round(flowVelocity * 100.0f) / 100.0f;
+  doc["turbidity_ntu"]     = round(turbidity);
+  doc["temperature_c"]     = round(temperature * 10.0f) / 10.0f;
+  doc["humidity_pct"]      = round(humidity * 10.0f) / 10.0f;
+  doc["water_level_label"] = wlLabel;
+  doc["device_id"]         = "esp32-floodsense";
+
+  char payload[256];
+  serializeJson(doc, payload);
+
+  if (mqtt.connected()) {
+    bool ok = mqtt.publish(TOPIC_SENSOR, payload);
+    Serial.printf("[MQTT OUT] %s → %s\n", TOPIC_SENSOR, ok ? "OK" : "FAIL");
+  } else {
+    Serial.println("[MQTT] Not connected – skipping publish");
+  }
+}
+
